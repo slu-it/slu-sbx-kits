@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# slu-python-install: install and switch Python and uv versions inside a
+# Docker Sandbox. Part of slu-sbx-python-kit (https://github.com/slu-it/slu-sbx-kits).
+#
+# Layout (everything owned by the agent user, so no root is needed):
+#   /opt/uv/versions/<uv-version>/{uv,uvx}   installed uv releases
+#   /opt/uv/current                          symlink to the active uv release
+#   /opt/uv/python/                          uv-managed Pythons (UV_PYTHON_INSTALL_DIR)
+#   /opt/uv/python-current                   symlink to the active Python
+#   /usr/local/bin/{uv,uvx,python,python3}   symlinks through the two "current" links
+#
+# The kit's image build runs this script too (SLU_KIT_BUILD=1), which skips
+# the steps that only make sense inside a running sandbox.
+set -euo pipefail
+
+prog="$(basename "$0")"
+uv_root="${SLU_UV_ROOT:-/opt/uv}"
+build_mode="${SLU_KIT_BUILD:-0}"
+export UV_PYTHON_INSTALL_DIR="$uv_root/python"
+
+usage() {
+  cat <<EOF
+Usage:
+  $prog <python-version> [--uv <uv-version>]
+                            Install a Python with uv and make it the active one
+  $prog --uv <uv-version>   Download a uv release and make it the active one
+  $prog --use <python-version>
+                            Switch to an already installed Python
+  $prog --list              List installed Pythons and uv releases
+                            (* marks the active ones)
+  $prog --remove <python-version>
+                            Delete an installed Python (not the active one)
+  $prog --help              Show this help
+
+<python-version> is a minor line (e.g. 3.13, which picks the latest release
+of that line) or an exact version (e.g. 3.13.9).
+<uv-version> is an exact uv release (e.g. 0.13.14) or "latest".
+
+The active Python is $uv_root/python-current; python and python3 in
+/usr/local/bin point there, and it is uv's global default (uv python pin
+--global), so uv venv, uv run and uvx use it unless a project pins another
+version. Pythons come from uv's python-build-standalone downloads; uv
+releases come from GitHub (github.com/astral-sh/uv) and are verified against
+their published SHA-256 checksums.
+
+Changes last until the sandbox is recreated; recreating it restores the
+versions that the kit image ships.
+EOF
+}
+
+die() { echo "$prog: $*" >&2; exit 1; }
+info() { [ "$build_mode" = 1 ] || echo "$prog: $*" >&2; }
+
+uv() { "$uv_root/current/uv" "$@"; }
+
+swap_link() {
+  local target="$1" link="$2" tmp_link="$2.tmp.$$"
+  ln -sfn "$target" "$tmp_link"
+  mv -Tf "$tmp_link" "$link"
+}
+
+install_uv() {
+  local version="$1" target url tmp resolved
+  case "$(uname -m)" in
+    x86_64 | amd64) target=x86_64-unknown-linux-musl ;;
+    aarch64 | arm64) target=aarch64-unknown-linux-musl ;;
+    *) die "unsupported architecture: $(uname -m)" ;;
+  esac
+  if [ "$version" = latest ]; then
+    url="https://github.com/astral-sh/uv/releases/latest/download/uv-$target.tar.gz"
+  elif [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    if [ -x "$uv_root/versions/$version/uv" ]; then
+      info "uv $version is already installed"
+      swap_link "versions/$version" "$uv_root/current"
+      return
+    fi
+    url="https://github.com/astral-sh/uv/releases/download/$version/uv-$target.tar.gz"
+  else
+    die "invalid uv version '$version' (expected e.g. 0.13.14 or latest)"
+  fi
+
+  mkdir -p "$uv_root/versions"
+  tmp="$(mktemp -d "$uv_root/.download.XXXXXX")"
+  # shellcheck disable=SC2064 # expand $tmp now
+  trap "rm -rf '$tmp'" EXIT
+
+  info "downloading uv $version ($target)"
+  curl -fsSL -o "$tmp/uv-$target.tar.gz" "$url" || die "download failed: $url"
+  curl -fsSL -o "$tmp/uv-$target.tar.gz.sha256" "$url.sha256" || die "checksum download failed"
+  (cd "$tmp" && sha256sum --quiet -c "uv-$target.tar.gz.sha256") || die "checksum mismatch for uv $version"
+  mkdir "$tmp/uv"
+  tar -xzf "$tmp/uv-$target.tar.gz" -C "$tmp/uv" --strip-components=1 --no-same-owner
+  resolved="$("$tmp/uv/uv" --version | awk '{print $2}')"
+  [ -n "$resolved" ] || die "cannot determine the downloaded uv version"
+  if [ -x "$uv_root/versions/$resolved/uv" ]; then
+    info "uv $resolved is already installed"
+  else
+    mv "$tmp/uv" "$uv_root/versions/$resolved"
+  fi
+  swap_link "versions/$resolved" "$uv_root/current"
+  info "active uv: $resolved"
+}
+
+# Prints the installation directory of an installed Python, e.g.
+# /opt/uv/python/cpython-3.13-linux-aarch64-gnu (uv's minor-version link,
+# which follows patch upgrades) for "3.13".
+python_dir() {
+  local interpreter
+  interpreter="$(uv python find --managed-python --no-project "$1" 2>/dev/null)" || return 1
+  case "$interpreter" in "$UV_PYTHON_INSTALL_DIR"/*) ;; *) return 1 ;; esac
+  dirname "$(dirname "$interpreter")"
+}
+
+activate_python() {
+  local dir="$1" minor
+  swap_link "python/$(basename "$dir")" "$uv_root/python-current"
+  minor="$("$uv_root/python-current/bin/python3" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+  if [ "$build_mode" != 1 ]; then
+    # Make it uv's default outside projects that pin their own version.
+    (cd / && uv python pin --global "$minor" >/dev/null)
+    info "active Python: $("$uv_root/python-current/bin/python3" --version 2>&1) (uv global pin: $minor)"
+  fi
+}
+
+install_python() {
+  local version="$1" dir
+  [[ "$version" =~ ^3\.[0-9]+(\.[0-9]+)?$ ]] || die "invalid Python version '$version' (expected e.g. 3.13 or 3.13.9)"
+  [ -x "$uv_root/current/uv" ] || die "no active uv; run $prog --uv latest first"
+  if [ "$build_mode" = 1 ]; then
+    uv python install --no-bin "$version"
+  else
+    uv python install "$version"
+  fi
+  dir="$(python_dir "$version")" || die "uv did not install Python $version under $UV_PYTHON_INSTALL_DIR"
+  activate_python "$dir"
+}
+
+use_python() {
+  local dir
+  dir="$(python_dir "$1")" || die "Python $1 is not installed (see $prog --list)"
+  activate_python "$dir"
+}
+
+list() {
+  local active_python active_uv dir name version
+  active_python="$(readlink -f "$uv_root/python-current" 2>/dev/null || true)"
+  active_uv="$(readlink "$uv_root/current" 2>/dev/null || true)"
+  echo "Python:"
+  for dir in "$UV_PYTHON_INSTALL_DIR"/cpython-*/; do
+    dir="${dir%/}"
+    [ -L "$dir" ] && continue
+    [ -x "$dir/bin/python3" ] || continue
+    name="$(basename "$dir")"
+    if [ "$dir" = "$active_python" ]; then echo "* $name"; else echo "  $name"; fi
+  done
+  echo "uv:"
+  for dir in "$uv_root"/versions/*/; do
+    dir="${dir%/}"
+    [ -x "$dir/uv" ] || continue
+    version="$(basename "$dir")"
+    if [ "versions/$version" = "$active_uv" ]; then echo "* $version"; else echo "  $version"; fi
+  done
+}
+
+remove_python() {
+  local dir
+  dir="$(python_dir "$1")" || die "Python $1 is not installed (see $prog --list)"
+  [ "$(readlink -f "$dir")" != "$(readlink -f "$uv_root/python-current")" ] \
+    || die "Python $1 is active; switch to another version first"
+  uv python uninstall "$1"
+}
+
+python_version=""
+uv_version=""
+action=install
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h | --help) usage; exit 0 ;;
+    --list) action=list ;;
+    --use) [ $# -ge 2 ] || die "usage: $prog --use <python-version>"; action=use; python_version="$2"; shift ;;
+    --remove) [ $# -ge 2 ] || die "usage: $prog --remove <python-version>"; action=remove; python_version="$2"; shift ;;
+    --uv) [ $# -ge 2 ] || die "usage: $prog [<python-version>] --uv <uv-version>"; uv_version="$2"; shift ;;
+    -*) usage >&2; exit 2 ;;
+    *) [ -z "$python_version" ] || die "unexpected argument '$1'"; python_version="$1" ;;
+  esac
+  shift
+done
+
+case "$action" in
+  list) list ;;
+  use) use_python "$python_version" ;;
+  remove) remove_python "$python_version" ;;
+  install)
+    [ -n "$python_version" ] || [ -n "$uv_version" ] || { usage >&2; exit 2; }
+    if [ -n "$uv_version" ]; then install_uv "$uv_version"; fi
+    if [ -n "$python_version" ]; then install_python "$python_version"; fi
+    ;;
+esac

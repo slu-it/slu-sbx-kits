@@ -6,7 +6,8 @@ kind: mixin
 displayName: Node.js + pnpm
 description: >-
   Adds Node.js (official nodejs.org build) and pnpm to any v3 workload. Versions
-  are selected with the node_version and pnpm_version arguments at build time.
+  are selected with the node_version and pnpm_version arguments at build time;
+  slu-node-install switches versions inside a running sandbox.
 sourceUrl: https://github.com/slu-it/slu-sbx-kits
 
 args:
@@ -26,6 +27,8 @@ provides:
   - "pnpm@${{ kit.args.pnpm_version }}"
 
 capabilities:
+  # The npm registry for packages and pnpm, and nodejs.org for native addon
+  # headers and the Node.js downloads that slu-node-install uses.
   - type: com.docker.sandbox/network-policy@1
     config:
       runtime:

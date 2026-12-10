@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# slu-java-install: install and switch Eclipse Temurin JDKs inside a Docker
+# Sandbox. Part of slu-sbx-java-kit (https://github.com/slu-it/slu-sbx-kits).
+#
+# Layout (everything owned by the agent user, so no root is needed):
+#   /opt/java/<release>/   one directory per installed JDK, e.g. 25.0.5.1+2
+#   /opt/java/current      symlink to the active JDK; JAVA_HOME points here
+#   /usr/local/bin/<tool>  symlinks to /opt/java/current/bin/<tool>
+#
+# The kit's image build runs this script too (SLU_KIT_BUILD=1), which skips
+# the steps that only make sense inside a running sandbox.
+set -euo pipefail
+
+prog="$(basename "$0")"
+java_root="${SLU_JAVA_ROOT:-/opt/java}"
+truststore_tool="${SLU_JAVA_TRUSTSTORE_TOOL:-/usr/local/lib/slu-sbx-java-kit/SyncTrustStore.java}"
+ca_bundle="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
+build_mode="${SLU_KIT_BUILD:-0}"
+
+usage() {
+  cat <<EOF
+Usage:
+  $prog <version>           Download a Temurin JDK and make it the active one
+  $prog --use <version>     Switch to an already installed JDK
+  $prog --list              List installed JDKs (* marks the active one)
+  $prog --remove <version>  Delete an installed JDK (not the active one)
+  $prog --sync-truststore   Import the system CA bundle into every installed JDK
+  $prog --help              Show this help
+
+<version> for installing is a Java feature release, 11 or later (e.g. 21 or
+25, which picks the latest release of that line), or an exact Temurin release
+(e.g. 21.0.5+11). For --use and --remove it is an installed release or a
+unique prefix of one (e.g. 21).
+
+The active JDK is $java_root/current, which is JAVA_HOME. java, javac and the
+other JDK tools in /usr/local/bin point there, so switching takes effect for
+new processes right away. Restart long-running JVMs such as Gradle daemons
+(./gradlew --stop) to pick up the new JDK.
+
+Downloads come from the Adoptium GitHub releases
+(github.com/adoptium/temurin<N>-binaries) and are verified against their
+published SHA-256 checksums. Changes last until the sandbox is recreated;
+recreating it restores the JDK that the kit image ships.
+EOF
+}
+
+die() { echo "$prog: $*" >&2; exit 1; }
+info() { [ "$build_mode" = 1 ] || echo "$prog: $*" >&2; }
+
+arch() {
+  case "$(uname -m)" in
+    x86_64 | amd64) echo x64 ;;
+    aarch64 | arm64) echo aarch64 ;;
+    *) die "unsupported architecture: $(uname -m)" ;;
+  esac
+}
+
+active_release() {
+  if [ -L "$java_root/current" ]; then readlink "$java_root/current"; fi
+}
+
+installed_releases() {
+  local dir
+  for dir in "$java_root"/*/; do
+    dir="${dir%/}"
+    [ -L "$dir" ] && continue
+    [ -x "$dir/bin/java" ] || continue
+    basename "$dir"
+  done | sort -V
+}
+
+# Resolves an installed release from an exact name or a unique prefix.
+find_installed() {
+  local wanted="$1" release matches=()
+  while IFS= read -r release; do
+    [ -n "$release" ] || continue
+    if [ "$release" = "$wanted" ]; then echo "$release"; return; fi
+    case "$release" in "$wanted".* | "$wanted"+*) matches+=("$release") ;; esac
+  done < <(installed_releases)
+  case "${#matches[@]}" in
+    1) echo "${matches[0]}" ;;
+    0) die "no installed JDK matches '$wanted' (see $prog --list)" ;;
+    *) die "'$wanted' matches several installed JDKs: ${matches[*]}" ;;
+  esac
+}
+
+sync_truststore() {
+  local jdk="$1"
+  if [ ! -r "$ca_bundle" ]; then
+    info "CA bundle $ca_bundle not readable; skipping trust store import for $(basename "$jdk")"
+    return 0
+  fi
+  "$jdk/bin/java" "$truststore_tool" "$ca_bundle" "$jdk/lib/security/cacerts"
+}
+
+# Makes tools that the kit image did not link (because the JDK it ships lacks
+# them) available through ~/.local/bin, which precedes /usr/local/bin.
+link_extra_tools() {
+  [ "$build_mode" = 1 ] && return 0
+  local tool name
+  for tool in "$java_root"/current/bin/*; do
+    name="$(basename "$tool")"
+    [ -e "/usr/local/bin/$name" ] && continue
+    mkdir -p "$HOME/.local/bin"
+    [ -e "$HOME/.local/bin/$name" ] || ln -s "$java_root/current/bin/$name" "$HOME/.local/bin/$name"
+  done
+}
+
+activate() {
+  local release="$1" tmp_link="$java_root/.current.$$"
+  ln -sfn "$release" "$tmp_link"
+  mv -Tf "$tmp_link" "$java_root/current"
+  link_extra_tools
+  if [ "$build_mode" != 1 ]; then
+    info "active JDK: $release (JAVA_HOME=$java_root/current)"
+    "$java_root/current/bin/java" -version 2>&1 | grep -v '^Picked up' >&2 || true
+    info "restart running JVMs (e.g. ./gradlew --stop) to use it"
+  fi
+}
+
+install_jdk() {
+  local version="$1" feature tag release asset base tmp
+  if [[ "$version" =~ ^[0-9]+$ ]]; then
+    feature="$version"
+    [ "$feature" -ge 11 ] || die "Java $feature is not supported (11 or later)"
+    tag="$(curl -fsS -o /dev/null -w '%{redirect_url}' \
+      "https://github.com/adoptium/temurin${feature}-binaries/releases/latest")" \
+      || die "cannot look up the latest Temurin $feature release"
+    tag="${tag##*/}"
+    tag="${tag//%2B/+}"
+    tag="${tag//%2b/+}"
+    [[ "$tag" == jdk-* ]] || die "no Temurin $feature release found"
+  elif [[ "$version" =~ ^(jdk-)?([0-9]+)(\.[0-9]+)*\+[0-9]+$ ]]; then
+    feature="${BASH_REMATCH[2]}"
+    tag="jdk-${version#jdk-}"
+  else
+    die "invalid version '$version' (expected e.g. 21 or 21.0.5+11)"
+  fi
+
+  release="${tag#jdk-}"
+  if [ -x "$java_root/$release/bin/java" ]; then
+    info "JDK $release is already installed"
+    activate "$release"
+    return
+  fi
+
+  asset="OpenJDK${feature}U-jdk_$(arch)_linux_hotspot_${release//+/_}.tar.gz"
+  base="https://github.com/adoptium/temurin${feature}-binaries/releases/download/${tag//+/%2B}"
+  mkdir -p "$java_root"
+  tmp="$(mktemp -d "$java_root/.download.XXXXXX")"
+  # shellcheck disable=SC2064 # expand $tmp now
+  trap "rm -rf '$tmp'" EXIT
+
+  info "downloading $asset"
+  curl -fsSL -o "$tmp/$asset" "$base/$asset" || die "download failed: $base/$asset"
+  curl -fsSL -o "$tmp/$asset.sha256.txt" "$base/$asset.sha256.txt" || die "checksum download failed"
+  (cd "$tmp" && sha256sum --quiet -c "$asset.sha256.txt") || die "checksum mismatch for $asset"
+
+  mkdir "$tmp/jdk"
+  tar -xzf "$tmp/$asset" -C "$tmp/jdk" --strip-components=1 --no-same-owner
+  [ -x "$tmp/jdk/bin/java" ] || die "$asset does not contain bin/java"
+  if [ "$build_mode" != 1 ]; then sync_truststore "$tmp/jdk"; fi
+  mv "$tmp/jdk" "$java_root/$release"
+  activate "$release"
+}
+
+list() {
+  local active release
+  active="$(active_release)"
+  while IFS= read -r release; do
+    [ -n "$release" ] || continue
+    if [ "$release" = "$active" ]; then echo "* $release"; else echo "  $release"; fi
+  done < <(installed_releases)
+}
+
+remove() {
+  local release
+  release="$(find_installed "$1")"
+  [ "$release" != "$(active_release)" ] || die "$release is the active JDK; switch to another one first"
+  rm -rf "${java_root:?}/$release"
+  info "removed JDK $release"
+}
+
+sync_all() {
+  local release
+  while IFS= read -r release; do
+    [ -n "$release" ] && sync_truststore "$java_root/$release"
+  done < <(installed_releases)
+}
+
+case "${1:-}" in
+  -h | --help) usage ;;
+  --list) list ;;
+  --use)
+    [ $# -eq 2 ] || die "usage: $prog --use <version>"
+    release="$(find_installed "$2")"
+    activate "$release"
+    ;;
+  --remove) [ $# -eq 2 ] || die "usage: $prog --remove <version>"; remove "$2" ;;
+  --sync-truststore) sync_all ;;
+  "" | -*) usage >&2; exit 2 ;;
+  *) [ $# -eq 1 ] || die "usage: $prog <version>"; install_jdk "$1" ;;
+esac

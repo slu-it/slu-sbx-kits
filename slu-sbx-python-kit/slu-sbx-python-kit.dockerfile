@@ -1,32 +1,36 @@
 # syntax=docker/dockerfile:1
-# UV_VERSION and PYTHON_VERSION are supplied by the kit descriptor
-# (args uv_version and python_version); the default here only mirrors the
-# descriptor default.
-ARG UV_VERSION=0.13.14
-FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
-
 FROM debian:trixie-slim AS build
+# PYTHON_VERSION and UV_VERSION are supplied by the kit descriptor
+# (args python_version and uv_version).
 ARG PYTHON_VERSION
-COPY --from=uv /uv /uvx /usr/local/bin/
+ARG UV_VERSION
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+COPY files/ /out/
 
-# Install the interpreter at its final path, so any absolute links uv creates
-# inside the install directory stay valid in the published image. Link the
-# interpreter into /usr/local/bin, which precedes /usr/bin on the workload's
-# PATH, so it wins over any distribution Python. The install directory belongs
-# to the agent (uid 1000) so it can add further Python versions with uv.
-ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
-    UV_PYTHON_BIN_DIR=/tmp/uv-python-bin
+# Install uv and Python with the same helper the agent uses at runtime, so
+# every image build exercises it. Everything lands at its final path under
+# /opt/uv, so absolute links uv creates stay valid in the published image.
+# Link the tools into /usr/local/bin through the helper's "current" links:
+# /usr/local/bin precedes /usr/bin on the workload's PATH, so they win over
+# any distribution Python or uv, and the helper can switch versions by
+# retargeting one symlink. python3.X points at its own installation so it
+# keeps working after a switch. /opt/uv belongs to the agent (uid 1000), so
+# none of that needs root.
 RUN set -eu; \
-    uv python install "$PYTHON_VERSION"; \
-    py="$(uv python find --managed-python "$PYTHON_VERSION")"; \
-    minor="$("$py" -c 'import sys; print("python%d.%d" % sys.version_info[:2])')"; \
-    "$py" --version; \
+    SLU_KIT_BUILD=1 /out/usr/local/bin/slu-python-install "$PYTHON_VERSION" --uv "$UV_VERSION"; \
+    py_dir="$(readlink /opt/uv/python-current)"; \
+    minor="$(/opt/uv/python-current/bin/python3 -c 'import sys; print("python%d.%d" % sys.version_info[:2])')"; \
     mkdir -p /out/opt /out/usr/local/bin; \
-    cp -a /opt/uv-python /out/opt/uv-python; \
-    cp -a /usr/local/bin/uv /usr/local/bin/uvx /out/usr/local/bin/; \
-    for n in python python3 "$minor"; do ln -s "$py" "/out/usr/local/bin/$n"; done; \
-    chown -R 1000:1000 /out/opt/uv-python
+    cp -a /opt/uv /out/opt/uv; \
+    for n in uv uvx; do ln -s "/opt/uv/current/$n" "/out/usr/local/bin/$n"; done; \
+    for n in python python3; do ln -s /opt/uv/python-current/bin/python3 "/out/usr/local/bin/$n"; done; \
+    ln -s "/opt/uv/$py_dir/bin/$minor" "/out/usr/local/bin/$minor"; \
+    chown -R 1000:1000 /out/opt/uv; \
+    /out/usr/local/bin/python3 --version; \
+    /opt/uv/current/uv --version
 
 FROM scratch
 COPY --from=build /out/ /
-ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python

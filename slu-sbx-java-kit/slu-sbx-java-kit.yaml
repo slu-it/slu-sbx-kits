@@ -6,7 +6,8 @@ kind: mixin
 displayName: Java (Eclipse Temurin JDK)
 description: >-
   Adds an Eclipse Temurin JDK to any v3 workload. The feature release is
-  selected with the java_version argument at build time.
+  selected with the java_version argument at build time; slu-java-install
+  switches JDKs inside a running sandbox.
 sourceUrl: https://github.com/slu-it/slu-sbx-kits
 
 args:
@@ -19,7 +20,9 @@ args:
 provides: ["java@${{ kit.args.java_version }}"]
 
 capabilities:
-  - type: com.docker.sandbox/network-policy@1
+  # Package repositories for builds, plus the Adoptium release downloads that
+  # slu-java-install uses (GitHub redirects release assets to its CDN hosts).
+  - type: com.docker.sandbox/network-policy@2
     config:
       runtime:
         allow:
@@ -29,16 +32,22 @@ capabilities:
           - downloads.gradle.org:443
           - plugins.gradle.org:443
           - plugins-artifacts.gradle.org:443
+          - hosts: [github.com]
+            methods: [GET, HEAD]
+            paths: ["/adoptium/**"]
+          - hosts: [release-assets.githubusercontent.com, objects.githubusercontent.com]
+            methods: [GET, HEAD]
 
   # Temurin ships its own trust store and ignores the system CA bundle. Import
-  # the system bundle (which carries the sandbox proxy CA) once the sandbox
-  # exists, so Maven/Gradle downloads through the proxy verify.
+  # the system bundle (which carries the sandbox proxy CA) into every installed
+  # JDK once the sandbox exists, so HTTPS through the proxy verifies. Runs as
+  # the agent, who owns /opt/java.
   - type: com.docker.sandbox/lifecycle@1
     config:
       install:
-        - command: /opt/java/openjdk/bin/java /usr/local/lib/slu-sbx-java-kit/SyncTrustStore.java /etc/ssl/certs/ca-certificates.crt
+        - command: /usr/local/bin/slu-java-install --sync-truststore
           description: Import system CA certificates into the JDK trust store
-          user: "0"
+          user: "1000"
 
   - type: com.docker.sandbox/agent-context@1
     config:

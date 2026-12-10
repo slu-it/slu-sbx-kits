@@ -7,7 +7,7 @@ displayName: Python + uv
 description: >-
   Adds a uv-managed CPython (python-build-standalone) and uv to any v3 workload.
   Versions are selected with the python_version and uv_version arguments at
-  build time.
+  build time; slu-python-install switches versions inside a running sandbox.
 sourceUrl: https://github.com/slu-it/slu-sbx-kits
 
 args:
@@ -18,8 +18,8 @@ args:
     buildArg: PYTHON_VERSION
   uv_version:
     default: "0.13.14"
-    pattern: '^[0-9]+\.[0-9]+(\.[0-9]+)?$'
-    description: uv version, either a minor line (e.g. 0.13) or an exact version (e.g. 0.13.14).
+    pattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+    description: Exact uv release to install (e.g. 0.13.14).
     buildArg: UV_VERSION
 
 provides:
@@ -27,12 +27,22 @@ provides:
   - "uv@${{ kit.args.uv_version }}"
 
 capabilities:
-  - type: com.docker.sandbox/network-policy@1
+  # PyPI for packages, plus the downloads slu-python-install and
+  # `uv python install` use: Pythons from releases.astral.sh (with GitHub as
+  # the upstream), uv releases from GitHub (which redirects release assets to
+  # its CDN hosts).
+  - type: com.docker.sandbox/network-policy@2
     config:
       runtime:
         allow:
           - pypi.org:443
           - files.pythonhosted.org:443
+          - releases.astral.sh:443
+          - hosts: [github.com]
+            methods: [GET, HEAD]
+            paths: ["/astral-sh/**"]
+          - hosts: [release-assets.githubusercontent.com, objects.githubusercontent.com]
+            methods: [GET, HEAD]
 
   - type: com.docker.sandbox/agent-context@1
     config:

@@ -1,6 +1,4 @@
 {
-  "smoke": "java -version 2>&1 | tee /dev/stderr | grep -Eq \"version \\\"${java_version}[.\\\"]\" && javac -version && test \"$(readlink -f \"$(command -v java)\")\" = /opt/java/openjdk/bin/java && test \"$JAVA_HOME\" = /opt/java/openjdk",
-  "smoke_root": "java /usr/local/lib/slu-sbx-java-kit/SyncTrustStore.java /etc/ssl/certs/ca-certificates.crt && java /usr/local/lib/slu-sbx-java-kit/SyncTrustStore.java /etc/ssl/certs/ca-certificates.crt | grep -q 'added 0 '",
   "variants": [
     { "tags": ["21"], "args": { "java_version": "21" } },
     { "tags": ["25", "latest"], "args": { "java_version": "25" } }

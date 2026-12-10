@@ -1,5 +1,4 @@
 {
-  "smoke": "node --version | tee /dev/stderr | grep -Eq \"^v${node_version}(\\.|$)\" && test \"$(readlink -f \"$(command -v node)\")\" = /opt/node/bin/node && npm --version && pnpm --version | tee /dev/stderr | grep -Eq \"^${pnpm_version:-[0-9]+}(\\.|$)\" && tmp_dir=\"$(mktemp -d)\" && cd \"$tmp_dir\" && pnpm init >/dev/null && test -f package.json",
   "variants": [
     { "tags": ["22"], "args": { "node_version": "22" } },
     { "tags": ["24", "latest"], "args": { "node_version": "24" } }

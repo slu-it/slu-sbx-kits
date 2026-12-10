@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# slu-node-install: install and switch Node.js and pnpm versions inside a
+# Docker Sandbox. Part of slu-sbx-node-kit (https://github.com/slu-it/slu-sbx-kits).
+#
+# Layout (everything owned by the agent user, so no root is needed):
+#   /opt/node/<version>/   one Node.js installation per version, each with
+#                          its own pnpm installed into it
+#   /opt/node/current      symlink to the active installation
+#   /usr/local/bin/<tool>  symlinks to /opt/node/current/bin/<tool>
+#
+# The kit's image build runs this script too (SLU_KIT_BUILD=1), which skips
+# the steps that only make sense inside a running sandbox.
+set -euo pipefail
+
+prog="$(basename "$0")"
+node_root="${SLU_NODE_ROOT:-/opt/node}"
+build_mode="${SLU_KIT_BUILD:-0}"
+
+usage() {
+  cat <<EOF
+Usage:
+  $prog <node-version> [--pnpm <pnpm-version>]
+                            Download Node.js, install pnpm into it and make it
+                            the active installation
+  $prog --pnpm <pnpm-version>
+                            Install a pnpm version into the active Node.js
+  $prog --use <node-version>
+                            Switch to an already installed Node.js
+  $prog --list              List installed Node.js versions with their pnpm
+                            (* marks the active one)
+  $prog --remove <node-version>
+                            Delete an installed Node.js (not the active one)
+  $prog --help              Show this help
+
+<node-version> for installing is a major line (e.g. 22 or 24, which picks the
+latest release of that line) or an exact version (e.g. 22.11.0). For --use
+and --remove it is an installed version or a unique prefix of one (e.g. 22).
+
+<pnpm-version> is a major line (e.g. 10), an exact version (e.g. 10.20.0) or
+"latest". A newly installed Node.js gets the active pnpm version unless
+--pnpm says otherwise.
+
+The active installation is $node_root/current. node, npm, npx, pnpm and the
+other tools in /usr/local/bin point there, so switching takes effect for new
+processes right away.
+
+Node.js downloads come from nodejs.org and are verified against the release's
+SHASUMS256.txt; pnpm comes from the npm registry. Changes last until the
+sandbox is recreated; recreating it restores the versions the kit image ships.
+EOF
+}
+
+die() { echo "$prog: $*" >&2; exit 1; }
+info() { [ "$build_mode" = 1 ] || echo "$prog: $*" >&2; }
+
+arch() {
+  case "$(uname -m)" in
+    x86_64 | amd64) echo x64 ;;
+    aarch64 | arm64) echo arm64 ;;
+    *) die "unsupported architecture: $(uname -m)" ;;
+  esac
+}
+
+active_version() {
+  if [ -L "$node_root/current" ]; then readlink "$node_root/current"; fi
+}
+
+installed_versions() {
+  local dir
+  for dir in "$node_root"/*/; do
+    dir="${dir%/}"
+    [ -L "$dir" ] && continue
+    [ -x "$dir/bin/node" ] || continue
+    basename "$dir"
+  done | sort -V
+}
+
+# Resolves an installed version from an exact version or a unique prefix.
+find_installed() {
+  local wanted="$1" version matches=()
+  while IFS= read -r version; do
+    [ -n "$version" ] || continue
+    if [ "$version" = "$wanted" ]; then echo "$version"; return; fi
+    case "$version" in "$wanted".*) matches+=("$version") ;; esac
+  done < <(installed_versions)
+  case "${#matches[@]}" in
+    1) echo "${matches[0]}" ;;
+    0) die "no installed Node.js matches '$wanted' (see $prog --list)" ;;
+    *) die "'$wanted' matches several installed versions: ${matches[*]}" ;;
+  esac
+}
+
+pnpm_version_of() {
+  local dir="$1"
+  if [ -x "$dir/bin/pnpm" ]; then PATH="$dir/bin:$PATH" pnpm --version 2>/dev/null || true; fi
+}
+
+install_pnpm() {
+  local dir="$1" version="$2" label="$3"
+  [[ "$version" =~ ^([0-9]+(\.[0-9]+\.[0-9]+)?|latest)$ ]] \
+    || die "invalid pnpm version '$version' (expected e.g. 10, 10.20.0 or latest)"
+  info "installing pnpm@$version into Node.js $label"
+  PATH="$dir/bin:$PATH" npm install --global --prefix "$dir" \
+    --no-fund --no-audit --no-update-notifier --loglevel=error "pnpm@$version" >&2 \
+    || die "installing pnpm@$version failed"
+}
+
+# Makes tools that the kit image did not link (because the installation it
+# ships lacks them) available through ~/.local/bin, which precedes
+# /usr/local/bin.
+link_extra_tools() {
+  [ "$build_mode" = 1 ] && return 0
+  local tool name
+  for tool in "$node_root"/current/bin/*; do
+    name="$(basename "$tool")"
+    [ -e "/usr/local/bin/$name" ] && continue
+    mkdir -p "$HOME/.local/bin"
+    [ -e "$HOME/.local/bin/$name" ] || ln -s "$node_root/current/bin/$name" "$HOME/.local/bin/$name"
+  done
+}
+
+activate() {
+  local version="$1" tmp_link="$node_root/.current.$$"
+  ln -sfn "$version" "$tmp_link"
+  mv -Tf "$tmp_link" "$node_root/current"
+  link_extra_tools
+  info "active: Node.js $version, pnpm $(pnpm_version_of "$node_root/$version" || true)"
+}
+
+install_node() {
+  local version="$1" pnpm_version="$2" base asset resolved tmp
+  if [[ "$version" =~ ^[0-9]+$ ]]; then
+    base="https://nodejs.org/dist/latest-v${version}.x"
+  elif [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    base="https://nodejs.org/dist/v${version}"
+  else
+    die "invalid Node.js version '$version' (expected e.g. 22 or 22.11.0)"
+  fi
+
+  # A new installation keeps the active pnpm version unless told otherwise.
+  if [ -z "$pnpm_version" ]; then
+    pnpm_version="$(pnpm_version_of "$node_root/current")"
+    pnpm_version="${pnpm_version:-latest}"
+  fi
+
+  mkdir -p "$node_root"
+  tmp="$(mktemp -d "$node_root/.download.XXXXXX")"
+  # shellcheck disable=SC2064 # expand $tmp now
+  trap "rm -rf '$tmp'" EXIT
+
+  curl -fsSL -o "$tmp/SHASUMS256.txt" "$base/SHASUMS256.txt" \
+    || die "no Node.js release found for '$version'"
+  asset="$(grep -oE "node-v[0-9]+\.[0-9]+\.[0-9]+-linux-$(arch)\.tar\.gz" "$tmp/SHASUMS256.txt" | head -n1)"
+  [ -n "$asset" ] || die "no Node.js $version build for linux-$(arch)"
+  resolved="${asset#node-v}"
+  resolved="${resolved%%-linux-*}"
+
+  if [ -x "$node_root/$resolved/bin/node" ]; then
+    info "Node.js $resolved is already installed"
+  else
+    info "downloading $asset"
+    curl -fsSL -o "$tmp/$asset" "$base/$asset" || die "download failed: $base/$asset"
+    (cd "$tmp" && grep " ${asset}\$" SHASUMS256.txt | sha256sum --quiet -c -) \
+      || die "checksum mismatch for $asset"
+    mkdir "$tmp/node"
+    tar -xzf "$tmp/$asset" -C "$tmp/node" --strip-components=1 --no-same-owner
+    [ -x "$tmp/node/bin/node" ] || die "$asset does not contain bin/node"
+    install_pnpm "$tmp/node" "$pnpm_version" "$resolved"
+    mv "$tmp/node" "$node_root/$resolved"
+  fi
+  if [ "$(pnpm_version_of "$node_root/$resolved")" != "$pnpm_version" ] \
+    && [ "$pnpm_version" != latest ] \
+    && ! [[ "$(pnpm_version_of "$node_root/$resolved")" == "$pnpm_version".* ]]; then
+    install_pnpm "$node_root/$resolved" "$pnpm_version" "$resolved"
+  fi
+  activate "$resolved"
+}
+
+list() {
+  local active version
+  active="$(active_version)"
+  while IFS= read -r version; do
+    [ -n "$version" ] || continue
+    if [ "$version" = "$active" ]; then printf '* '; else printf '  '; fi
+    printf 'node %s, pnpm %s\n' "$version" "$(pnpm_version_of "$node_root/$version")"
+  done < <(installed_versions)
+}
+
+remove() {
+  local version
+  version="$(find_installed "$1")"
+  [ "$version" != "$(active_version)" ] || die "Node.js $version is active; switch to another version first"
+  rm -rf "${node_root:?}/$version"
+  info "removed Node.js $version"
+}
+
+node_version=""
+pnpm_version=""
+action=install
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h | --help) usage; exit 0 ;;
+    --list) action=list ;;
+    --use) [ $# -ge 2 ] || die "usage: $prog --use <node-version>"; action=use; node_version="$2"; shift ;;
+    --remove) [ $# -ge 2 ] || die "usage: $prog --remove <node-version>"; action=remove; node_version="$2"; shift ;;
+    --pnpm) [ $# -ge 2 ] || die "usage: $prog [<node-version>] --pnpm <pnpm-version>"; pnpm_version="$2"; shift ;;
+    -*) usage >&2; exit 2 ;;
+    *) [ -z "$node_version" ] || die "unexpected argument '$1'"; node_version="$1" ;;
+  esac
+  shift
+done
+
+case "$action" in
+  list) list ;;
+  use)
+    version="$(find_installed "$node_version")"
+    activate "$version"
+    ;;
+  remove) remove "$node_version" ;;
+  install)
+    if [ -n "$node_version" ]; then
+      install_node "$node_version" "$pnpm_version"
+    elif [ -n "$pnpm_version" ]; then
+      [ -n "$(active_version)" ] || die "no active Node.js installation"
+      install_pnpm "$node_root/$(active_version)" "$pnpm_version" "$(active_version)"
+      activate "$(active_version)"
+    else
+      usage >&2
+      exit 2
+    fi
+    ;;
+esac

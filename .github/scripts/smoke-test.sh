@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Smoke-tests a published kit image by overlaying it onto a v3 workload image
-# and running the checks declared in <kit>/matrix.json.
+# and running the kit's tests/smoke.sh in it as the agent user.
 #
-# This approximates what Docker Sandboxes does at sandbox creation (mixin
-# layers on top of the workload, mixin ENV merged with PATH appended). It does
-# not run lifecycle hooks or apply network policy; "smoke_root" covers what a
-# kit's install hooks do.
+# This approximates what Docker Sandboxes does at sandbox creation: mixin
+# layers on top of the workload, mixin ENV merged with PATH entries appended.
+# It doesn't apply network policy or run lifecycle hooks; a kit's smoke
+# script runs its hook commands itself where that matters.
 #
 # usage: smoke-test.sh <kit-dir> <image-ref> [name=value ...]
-#   name=value  kit args the image was built with; exported to the checks.
+#   name=value  kit args the image was built with; exported to the test.
 #
 # env:
 #   SMOKE_BASE  workload image to overlay onto (default docker.io/sbx/shell:1.0.0)
@@ -22,12 +22,9 @@ kit="${1%/}"
 ref="$2"
 shift 2
 base="${SMOKE_BASE:-docker.io/sbx/shell:1.0.0}"
-matrix="$kit/matrix.json"
-
-smoke="$(jq -r '.smoke // empty' "$matrix")"
-smoke_root="$(jq -r '.smoke_root // empty' "$matrix")"
-if [ -z "$smoke" ]; then
-  echo "no smoke command in $matrix" >&2
+test_script="$(cd "$kit" && pwd)/tests/smoke.sh"
+if [ ! -f "$test_script" ]; then
+  echo "no smoke test at $test_script" >&2
   exit 1
 fi
 
@@ -65,14 +62,10 @@ for element in ${path_suffix//:/ }; do
 done
 env_args+=(-e "PATH=$base_path")
 
-echo "::group::smoke ($kit as agent)"
-docker run --rm --user agent "${env_args[@]}" --entrypoint bash "$image" -euo pipefail -c "$smoke"
+echo "::group::smoke test $kit ($ref)"
+docker run --rm --user agent "${env_args[@]}" \
+  -v "$test_script:/tmp/kit-smoke.sh:ro" \
+  --entrypoint bash "$image" -euo pipefail /tmp/kit-smoke.sh
 echo "::endgroup::"
-
-if [ -n "$smoke_root" ]; then
-  echo "::group::smoke ($kit as root)"
-  docker run --rm --user 0 "${env_args[@]}" --entrypoint bash "$image" -euo pipefail -c "$smoke_root"
-  echo "::endgroup::"
-fi
 
 echo "smoke test passed: $ref"
