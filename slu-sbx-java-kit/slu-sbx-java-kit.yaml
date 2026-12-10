@@ -1,0 +1,45 @@
+# syntax=docker/sandbox-kit:3
+# Docker Sandbox kit (mixin): Eclipse Temurin JDK.
+# Usage and design notes: see README.md in this directory.
+schemaVersion: "3"
+kind: mixin
+displayName: Java (Eclipse Temurin JDK)
+description: >-
+  Adds an Eclipse Temurin JDK to any v3 workload. The feature release is
+  selected with the java_version argument at build time.
+sourceUrl: https://github.com/slu-it/slu-sbx-kits
+
+args:
+  java_version:
+    default: "25"
+    pattern: '^[0-9]+$'
+    description: Java feature release to install (e.g. 21, 25); the latest patch release of that line is used.
+    buildArg: JAVA_VERSION
+
+provides: ["java@${{ kit.args.java_version }}"]
+
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      runtime:
+        allow:
+          - repo.maven.apache.org:443
+          - repo1.maven.org:443
+          - services.gradle.org:443
+          - downloads.gradle.org:443
+          - plugins.gradle.org:443
+          - plugins-artifacts.gradle.org:443
+
+  # Temurin ships its own trust store and ignores the system CA bundle. Import
+  # the system bundle (which carries the sandbox proxy CA) once the sandbox
+  # exists, so Maven/Gradle downloads through the proxy verify.
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command: /opt/java/openjdk/bin/java /usr/local/lib/slu-sbx-java-kit/SyncTrustStore.java /etc/ssl/certs/ca-certificates.crt
+          description: Import system CA certificates into the JDK trust store
+          user: "0"
+
+  - type: com.docker.sandbox/agent-context@1
+    config:
+      contentFile: ./slu-sbx-java-kit-context.md

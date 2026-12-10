@@ -1,0 +1,184 @@
+name: Build and publish kits
+
+# Builds every kit variant listed in <kit>/matrix.json and publishes it to
+# ghcr.io/<owner>/<kit>:<tag>.
+#
+# Kits are discovered, not listed: any directory <kit> holding <kit>/<kit>.yaml
+# and <kit>/matrix.json is picked up, so adding a kit needs no workflow change.
+#
+# Pull requests build the same multi-platform images but push them to a local
+# registry service instead of GHCR, so validation and smoke tests run on
+# exactly the artifact that would be published.
+#
+# Runtime versions are pinned to release lines (e.g. Java 21, Node 24), so the
+# weekly scheduled run rebuilds without cache to pick up new patch releases
+# and base images.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      no-cache:
+        description: Rebuild without the layer cache (picks up new patch releases).
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  PLATFORMS: linux/amd64,linux/arm64
+  KIT_TCK_VERSION: v3.0.0-m.14
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.discover.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Discover kit variants
+        id: discover
+        run: |
+          set -euo pipefail
+          for dir in */; do
+            kit="${dir%/}"
+            [ -f "$kit/$kit.yaml" ] || continue
+            if [ ! -f "$kit/matrix.json" ]; then
+              echo "::error file=$kit/$kit.yaml::kit $kit has no $kit/matrix.json"
+              exit 1
+            fi
+            jq -c --arg kit "$kit" \
+              '.variants[] | {kit: $kit, tags: .tags, args: (.args // {})}' \
+              "$kit/matrix.json"
+          done | jq -sc '{include: .}' > "$RUNNER_TEMP/matrix.json"
+          jq . "$RUNNER_TEMP/matrix.json"
+          if [ "$(jq '.include | length' "$RUNNER_TEMP/matrix.json")" -eq 0 ]; then
+            echo "::error::no kits found"
+            exit 1
+          fi
+          echo "matrix=$(cat "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.kit }}:${{ matrix.tags[0] }}
+    needs: discover
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    services:
+      # Push target for pull requests.
+      registry:
+        image: registry:2
+        ports:
+          - 5000:5000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compute image coordinates
+        id: coords
+        env:
+          KIT: ${{ matrix.kit }}
+          TAGS: ${{ join(matrix.tags, ' ') }}
+          ARGS: ${{ toJSON(matrix.args) }}
+          OWNER: ${{ github.repository_owner }}
+          PUBLISH: ${{ github.event_name != 'pull_request' }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH" = true ]; then
+            image="ghcr.io/${OWNER,,}/$KIT"
+          else
+            image="localhost:5000/$KIT"
+          fi
+          first="${TAGS%% *}"
+          {
+            echo "image=$image"
+            echo "tags<<__TAGS__"
+            for tag in $TAGS; do echo "$image:$tag"; done
+            echo "$image:$first-${GITHUB_SHA::7}"
+            echo "__TAGS__"
+            echo "build-args<<__ARGS__"
+            jq -r 'to_entries[] | "\(.key)=\(.value)"' <<<"$ARGS"
+            echo "__ARGS__"
+            echo "smoke-args=$(jq -r 'to_entries | map("\(.key)=\(.value)") | join(" ")' <<<"$ARGS")"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      # Kit builds need a container builder: the classic image store can drop
+      # the manifest annotations that carry the kit descriptor. Host networking
+      # lets the builder reach the local registry service.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: network=host
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.kit }}
+          file: ${{ matrix.kit }}/${{ matrix.kit }}.yaml
+          build-args: ${{ steps.coords.outputs.build-args }}
+          platforms: ${{ env.PLATFORMS }}
+          provenance: mode=min
+          sbom: false
+          push: true
+          tags: ${{ steps.coords.outputs.tags }}
+          no-cache: ${{ github.event_name == 'schedule' || inputs.no-cache == true }}
+          cache-from: type=gha,scope=${{ matrix.kit }}-${{ matrix.tags[0] }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.kit }}-${{ matrix.tags[0] }}
+
+      - uses: docker/sandbox-kit-spec/actions/setup-tck@7c8b7cd53acc7271184b5c66ab0acb9613df56c7 # v3.0.0-m.14
+        with:
+          version: ${{ env.KIT_TCK_VERSION }}
+
+      - name: Validate kit conformance
+        env:
+          REF: ${{ steps.coords.outputs.image }}@${{ steps.build.outputs.digest }}
+        run: kit-tck validate "$REF"
+
+      - name: Smoke test
+        env:
+          KIT: ${{ matrix.kit }}
+          REF: ${{ steps.coords.outputs.image }}@${{ steps.build.outputs.digest }}
+          SMOKE_ARGS: ${{ steps.coords.outputs.smoke-args }}
+        run: |
+          # shellcheck disable=SC2086 # SMOKE_ARGS is a space-separated list of name=value pairs
+          .github/scripts/smoke-test.sh "$KIT" "$REF" $SMOKE_ARGS
+
+      - name: Summary
+        if: github.event_name != 'pull_request'
+        env:
+          KIT: ${{ matrix.kit }}
+          TAGS: ${{ steps.coords.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### Published \`$KIT\`"
+            echo
+            echo "Digest: \`$DIGEST\`"
+            echo
+            while IFS= read -r tag; do echo "- \`$tag\`"; done <<<"$TAGS"
+          } >> "$GITHUB_STEP_SUMMARY"

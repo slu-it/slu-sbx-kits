@@ -1,0 +1,38 @@
+# syntax=docker/sandbox-kit:3
+# Docker Sandbox kit (mixin): Node.js + pnpm.
+# Usage and design notes: see README.md in this directory.
+schemaVersion: "3"
+kind: mixin
+displayName: Node.js + pnpm
+description: >-
+  Adds Node.js (official nodejs.org build) and pnpm to any v3 workload. Versions
+  are selected with the node_version and pnpm_version arguments at build time.
+sourceUrl: https://github.com/slu-it/slu-sbx-kits
+
+args:
+  node_version:
+    default: "24"
+    pattern: '^[0-9]+(\.[0-9]+\.[0-9]+)?$'
+    description: Node.js version, either a major line (e.g. 22, 24 -> latest release of that line) or an exact version (e.g. 24.11.1).
+    buildArg: NODE_VERSION
+  pnpm_version:
+    default: "12"
+    pattern: '^[0-9]+(\.[0-9]+\.[0-9]+)?$'
+    description: pnpm version, either a major line (e.g. 12 -> latest release of that line) or an exact version (e.g. 12.28.0).
+    buildArg: PNPM_VERSION
+
+provides:
+  - "node@${{ kit.args.node_version }}"
+  - "pnpm@${{ kit.args.pnpm_version }}"
+
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      runtime:
+        allow:
+          - registry.npmjs.org:443
+          - nodejs.org:443
+
+  - type: com.docker.sandbox/agent-context@1
+    config:
+      contentFile: ./slu-sbx-node-kit-context.md

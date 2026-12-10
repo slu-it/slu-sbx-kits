@@ -1,0 +1,39 @@
+# syntax=docker/sandbox-kit:3
+# Docker Sandbox kit (mixin): Python + uv.
+# Usage and design notes: see README.md in this directory.
+schemaVersion: "3"
+kind: mixin
+displayName: Python + uv
+description: >-
+  Adds a uv-managed CPython (python-build-standalone) and uv to any v3 workload.
+  Versions are selected with the python_version and uv_version arguments at
+  build time.
+sourceUrl: https://github.com/slu-it/slu-sbx-kits
+
+args:
+  python_version:
+    default: "3.14"
+    pattern: '^3\.[0-9]+(\.[0-9]+)?$'
+    description: CPython version, either a minor line (e.g. 3.13 -> latest release of that line) or an exact version (e.g. 3.13.9).
+    buildArg: PYTHON_VERSION
+  uv_version:
+    default: "0.13.14"
+    pattern: '^[0-9]+\.[0-9]+(\.[0-9]+)?$'
+    description: uv version, either a minor line (e.g. 0.13) or an exact version (e.g. 0.13.14).
+    buildArg: UV_VERSION
+
+provides:
+  - "python@${{ kit.args.python_version }}"
+  - "uv@${{ kit.args.uv_version }}"
+
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      runtime:
+        allow:
+          - pypi.org:443
+          - files.pythonhosted.org:443
+
+  - type: com.docker.sandbox/agent-context@1
+    config:
+      contentFile: ./slu-sbx-python-kit-context.md
