@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# install-build-tools: install the C toolchain Rust needs to link binaries and
+# build -sys crates, from the workload's own apt repositories. Part of
+# slu-sbx-rust-kit (https://github.com/slu-it/slu-sbx-kits).
+#
+# Runs as root once per sandbox, as the kit's lifecycle install hook. The
+# workload images ship no C compiler or linker, and copying one into the
+# mixin would bypass the workload's package database and could mismatch its
+# libc, so the distribution packages are installed instead. Idempotent.
+set -euo pipefail
+
+packages=(gcc libc6-dev pkg-config libssl-dev)
+
+[ "$(id -u)" = 0 ] || { echo "install-build-tools: must run as root" >&2; exit 1; }
+
+missing=()
+for package in "${packages[@]}"; do
+  if [ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null)" != "install ok installed" ]; then
+    missing+=("$package")
+  fi
+done
+if [ "${#missing[@]}" -eq 0 ]; then
+  echo "install-build-tools: ${packages[*]} already installed"
+  exit 0
+fi
+
+echo "install-build-tools: installing ${missing[*]}"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
+rm -rf /var/lib/apt/lists/*
+cc --version | head -n1

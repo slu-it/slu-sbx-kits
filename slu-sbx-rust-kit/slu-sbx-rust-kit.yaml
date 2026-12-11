@@ -1,0 +1,53 @@
+# syntax=docker/sandbox-kit:3
+# Docker Sandbox kit (mixin): Rust (rustup, cargo).
+# Usage and design notes: see README.md in this directory.
+schemaVersion: "3"
+kind: mixin
+displayName: Rust (rustup)
+description: >-
+  Adds rustup with a Rust toolchain (cargo, rustc, clippy, rustfmt) and a C
+  toolchain for linking to any v3 workload. The toolchain is selected with the
+  rust_version argument at build time; slu-rust-install switches toolchains
+  inside a running sandbox.
+sourceUrl: https://github.com/slu-it/slu-sbx-kits
+
+args:
+  rust_version:
+    default: "stable"
+    pattern: '^(stable|beta|nightly(-[0-9]{4}-[0-9]{2}-[0-9]{2})?|[0-9]+\.[0-9]+(\.[0-9]+)?)$'
+    description: Rust toolchain, either a channel (stable, beta, nightly, nightly-2026-12-01), a minor line (e.g. 1.85 -> latest release of that line) or an exact version (e.g. 1.85.1).
+    buildArg: RUST_VERSION
+
+# No provides: published kits must name a version there, and the default
+# toolchain is a channel (stable), which is not one.
+
+capabilities:
+  # crates.io for packages, plus static.rust-lang.org for the toolchains that
+  # rustup and slu-rust-install download. At install time, the workload's apt
+  # repositories (plain HTTP) for the C toolchain the install hook adds.
+  - type: com.docker.sandbox/network-policy@2
+    config:
+      install:
+        allow:
+          - deb.debian.org
+          - dhi.io
+      runtime:
+        allow:
+          - static.rust-lang.org:443
+          - crates.io:443
+          - index.crates.io:443
+          - static.crates.io:443
+
+  # The workloads ship no C compiler or linker, which rustc needs to link
+  # binaries and which -sys crates need to build. Install the distribution
+  # packages once the sandbox exists.
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command: /usr/local/lib/slu-sbx-rust-kit/install-build-tools
+          description: Install a C toolchain for linking and -sys crates
+          user: "0"
+
+  - type: com.docker.sandbox/agent-context@1
+    config:
+      contentFile: ./slu-sbx-rust-kit-context.md

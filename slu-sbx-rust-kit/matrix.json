@@ -1,0 +1,5 @@
+{
+  "variants": [
+    { "tags": ["stable", "latest"], "args": { "rust_version": "stable" } }
+  ]
+}

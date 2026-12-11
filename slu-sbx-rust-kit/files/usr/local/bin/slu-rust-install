@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# slu-rust-install: install and switch Rust toolchains inside a Docker
+# Sandbox. Part of slu-sbx-rust-kit (https://github.com/slu-it/slu-sbx-kits).
+#
+# A thin wrapper around rustup, which manages the toolchains.
+#
+# Layout (everything owned by the agent user, so no root is needed):
+#   /opt/rust/rustup/                 RUSTUP_HOME: toolchains and settings
+#   /opt/rust/cargo/                  CARGO_HOME: registry cache, cargo install
+#   /opt/rust/cargo/bin/              rustup and its proxies (cargo, rustc, ...)
+#   /usr/local/bin/<tool>             symlinks to /opt/rust/cargo/bin/<tool>
+#
+# The kit's image build runs this script too (SLU_KIT_BUILD=1), which skips
+# the steps that only make sense inside a running sandbox.
+set -euo pipefail
+
+prog="$(basename "$0")"
+rust_root="${SLU_RUST_ROOT:-/opt/rust}"
+build_mode="${SLU_KIT_BUILD:-0}"
+export RUSTUP_HOME="${RUSTUP_HOME:-$rust_root/rustup}"
+export CARGO_HOME="${CARGO_HOME:-$rust_root/cargo}"
+
+usage() {
+  cat <<EOF
+Usage:
+  $prog <toolchain>          Install a Rust toolchain and make it the default
+  $prog --use <toolchain>    Switch to an already installed toolchain
+  $prog --list               List installed toolchains (* marks the default)
+  $prog --remove <toolchain> Delete an installed toolchain (not the default)
+  $prog --help               Show this help
+
+<toolchain> is a channel (stable, beta, nightly), a dated nightly
+(nightly-2026-12-01), a minor line (e.g. 1.85, which picks the latest
+release of that line) or an exact version (e.g. 1.85.1).
+
+Toolchains are installed with rustup's minimal profile plus clippy and
+rustfmt. The default toolchain is what cargo, rustc and the other tools in
+/usr/local/bin run, unless a project pins another one (rust-toolchain.toml),
+which rustup installs on its own. Use rustup directly for anything else,
+e.g. rustup component add rust-src or rustup target add <triple>.
+
+Toolchains come from static.rust-lang.org. Changes last until the sandbox is
+recreated; recreating it restores the toolchain that the kit image ships.
+EOF
+}
+
+die() { echo "$prog: $*" >&2; exit 1; }
+info() { [ "$build_mode" = 1 ] || echo "$prog: $*" >&2; }
+
+rustup() { "$CARGO_HOME/bin/rustup" "$@"; }
+
+host_triple() {
+  case "$(uname -m)" in
+    x86_64 | amd64) echo x86_64-unknown-linux-gnu ;;
+    aarch64 | arm64) echo aarch64-unknown-linux-gnu ;;
+    *) die "unsupported architecture: $(uname -m)" ;;
+  esac
+}
+
+valid_toolchain() {
+  [[ "$1" =~ ^(stable|beta|nightly(-[0-9]{4}-[0-9]{2}-[0-9]{2})?|[0-9]+\.[0-9]+(\.[0-9]+)?)(-[a-z0-9_]+(-[a-z0-9_]+)+)?$ ]] \
+    || die "invalid toolchain '$1' (expected e.g. stable, nightly, 1.85 or 1.85.1)"
+}
+
+# Downloads rustup-init, verifies it and installs rustup without a toolchain.
+bootstrap_rustup() {
+  local triple url tmp expected actual
+  triple="$(host_triple)"
+  url="https://static.rust-lang.org/rustup/dist/$triple/rustup-init"
+  mkdir -p "$rust_root"
+  tmp="$(mktemp -d "$rust_root/.download.XXXXXX")"
+  # shellcheck disable=SC2064 # expand $tmp now
+  trap "rm -rf '$tmp'" EXIT
+
+  info "downloading rustup-init ($triple)"
+  curl -fsSL -o "$tmp/rustup-init" "$url" || die "download failed: $url"
+  curl -fsSL -o "$tmp/rustup-init.sha256" "$url.sha256" || die "checksum download failed"
+  expected="$(awk '{print $1; exit}' "$tmp/rustup-init.sha256")"
+  actual="$(sha256sum "$tmp/rustup-init" | awk '{print $1}')"
+  if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then die "checksum mismatch for rustup-init"; fi
+  chmod +x "$tmp/rustup-init"
+  # The default profile (with docs, clippy and rustfmt) applies to toolchains
+  # rustup installs on its own, e.g. for a project's rust-toolchain.toml.
+  "$tmp/rustup-init" -y --quiet --no-modify-path --profile default --default-toolchain none >&2
+  rm -rf "$tmp"
+  trap - EXIT
+}
+
+# Prints the full name of an installed toolchain (e.g. 1.85-aarch64-unknown-linux-gnu).
+find_installed() {
+  local wanted="$1" name
+  while IFS= read -r name; do
+    if [ "$name" = "$wanted" ] || [ "$name" = "$wanted-$(host_triple)" ]; then
+      echo "$name"
+      return
+    fi
+  done < <(installed_toolchains)
+  return 1
+}
+
+installed_toolchains() {
+  rustup toolchain list 2>/dev/null | awk '$1 != "no" {print $1}'
+}
+
+default_toolchain() {
+  rustup default 2>/dev/null | awk 'NR == 1 && $1 != "no" {print $1}'
+}
+
+install_toolchain() {
+  local version="$1"
+  valid_toolchain "$version"
+  [ -x "$CARGO_HOME/bin/rustup" ] || bootstrap_rustup
+  info "installing Rust $version"
+  rustup toolchain install "$version" --profile minimal -c clippy -c rustfmt --no-self-update >&2 \
+    || die "installing Rust $version failed"
+  rustup default "$version" >/dev/null 2>&1 || die "cannot make Rust $version the default"
+  info "default toolchain: $(default_toolchain) ($(rustup run "$version" rustc --version))"
+}
+
+use_toolchain() {
+  local name
+  valid_toolchain "$1"
+  name="$(find_installed "$1")" || die "Rust $1 is not installed (see $prog --list)"
+  rustup default "$name" >/dev/null 2>&1 || die "cannot make Rust $name the default"
+  info "default toolchain: $name ($(rustup run "$name" rustc --version))"
+}
+
+list() {
+  local default name
+  default="$(default_toolchain)"
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    if [ "$name" = "$default" ]; then printf '* '; else printf '  '; fi
+    printf '%s (%s)\n' "$name" "$(rustup run "$name" rustc --version 2>/dev/null | awk '{print $2}')"
+  done < <(installed_toolchains)
+}
+
+remove_toolchain() {
+  local name
+  valid_toolchain "$1"
+  name="$(find_installed "$1")" || die "Rust $1 is not installed (see $prog --list)"
+  [ "$name" != "$(default_toolchain)" ] || die "Rust $name is the default; switch to another toolchain first"
+  rustup toolchain uninstall "$name" >&2
+}
+
+toolchain=""
+action=install
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h | --help) usage; exit 0 ;;
+    --list) action=list ;;
+    --use) [ $# -ge 2 ] || die "usage: $prog --use <toolchain>"; action=use; toolchain="$2"; shift ;;
+    --remove) [ $# -ge 2 ] || die "usage: $prog --remove <toolchain>"; action=remove; toolchain="$2"; shift ;;
+    -*) usage >&2; exit 2 ;;
+    *) [ -z "$toolchain" ] || die "unexpected argument '$1'"; toolchain="$1" ;;
+  esac
+  shift
+done
+
+if [ "$action" != install ]; then
+  [ -x "$CARGO_HOME/bin/rustup" ] || die "rustup is not installed under $CARGO_HOME"
+fi
+
+case "$action" in
+  list) list ;;
+  use) use_toolchain "$toolchain" ;;
+  remove) remove_toolchain "$toolchain" ;;
+  install)
+    [ -n "$toolchain" ] || { usage >&2; exit 2; }
+    install_toolchain "$toolchain"
+    ;;
+esac
